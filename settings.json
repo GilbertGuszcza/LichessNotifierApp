@@ -1,0 +1,9 @@
+{
+  "api_key": "",
+  "check_interval_minutes": 15.0,
+  "board_size": 480,
+  "margin": 20,
+  "auto_listen": true,
+  "always_on_top": true,
+  "whisper_model": "medium"
+}

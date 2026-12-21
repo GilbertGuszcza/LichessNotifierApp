@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox, ttk
 
 import cairosvg
@@ -11,14 +12,68 @@ import chess
 import chess.svg
 import requests
 from dotenv import load_dotenv
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
+
+try:
+    import pystray
+except ImportError:
+    pystray = None
 
 from voice import VoiceRecognizer, parse_confirmation_voice, parse_voice_command
 
-load_dotenv()
+import sys
 
-CHECK_INTERVAL_SECONDS = 15 * 60  # 15 minut
-BOARD_SIZE = 480
+if not getattr(sys, "frozen", False):
+    load_dotenv()
+
+
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"
+DEFAULT_CHECK_INTERVAL_MINUTES = 15
+DEFAULT_BOARD_SIZE = 480
+DEFAULT_MARGIN = 20
+DEFAULT_WHISPER_MODEL = "small"
+
+
+def load_settings() -> dict:
+    defaults = {
+        "api_key": os.getenv("API_KEY", "").strip(),
+        "check_interval_minutes": DEFAULT_CHECK_INTERVAL_MINUTES,
+        "board_size": DEFAULT_BOARD_SIZE,
+        "margin": DEFAULT_MARGIN,
+        "auto_listen": True,
+        "always_on_top": True,
+        "whisper_model": DEFAULT_WHISPER_MODEL,
+    }
+    if SETTINGS_FILE.exists():
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                defaults.update(data)
+        except Exception as exc:
+            print(f"[Ustawienia] Błąd odczytu {SETTINGS_FILE}: {exc}")
+    return defaults
+
+
+def save_settings(settings: dict) -> None:
+    SETTINGS_FILE.write_text(
+        json.dumps(settings, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def create_tray_icon_image(size: int = 64) -> Image.Image:
+    """Prosta ikona szachownicy do zasobnika systemowego."""
+    img = Image.new("RGBA", (size, size), (30, 30, 35, 255))
+    draw = ImageDraw.Draw(img)
+    pad = 6
+    cell = (size - 2 * pad) // 4
+    for r in range(4):
+        for c in range(4):
+            color = (240, 235, 225, 255) if (r + c) % 2 == 0 else (75, 115, 153, 255)
+            x0 = pad + c * cell
+            y0 = pad + r * cell
+            draw.rectangle([x0, y0, x0 + cell, y0 + cell], fill=color)
+    return img
 
 
 def get_headers(token: str) -> dict[str, str]:
@@ -92,7 +147,7 @@ def render_svg_to_photoimage(
     selected_square: chess.Square | None = None,
     legal_targets: set[chess.Square] | None = None,
     pending_move: chess.Move | None = None,
-    size: int = BOARD_SIZE,
+    size: int = DEFAULT_BOARD_SIZE,
 ) -> ImageTk.PhotoImage:
     orientation = chess.BLACK if my_color == "black" else chess.WHITE
 
@@ -154,12 +209,22 @@ def ask_promotion_piece(parent: tk.Tk) -> str | None:
 
 
 class LichessNotifierApp:
-    def __init__(self, token: str):
-        self.token = token
+    def __init__(self, token: str | None = None):
+        self.settings = load_settings()
+        if token:
+            self.settings["api_key"] = token.strip()
+
+        self.token: str = self.settings.get("api_key", "").strip()
+        self.board_size: int = int(self.settings.get("board_size", DEFAULT_BOARD_SIZE))
+        self.margin: int = int(self.settings.get("margin", DEFAULT_MARGIN))
+        self.check_interval_seconds: int = max(
+            10, int(float(self.settings.get("check_interval_minutes", DEFAULT_CHECK_INTERVAL_MINUTES)) * 60)
+        )
+        self.always_on_top: bool = bool(self.settings.get("always_on_top", True))
+
         self.root = tk.Tk()
-        self.root.title("Lichess – Interaktywna szachownica (Auto-głos + SVG)")
-        self.root.withdraw()
-        self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+        self.root.title("Lichess – Ustawienia i szachownica")
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close_window)
         self.root.bind("<Return>", lambda _e: self.on_confirm_pending())
         self.root.bind("<Escape>", lambda _e: self.on_cancel_pending())
 
@@ -175,15 +240,24 @@ class LichessNotifierApp:
         self.pending_move: chess.Move | None = None
         self.busy = False
 
-        # Cykl życia automatycznego nasłuchu (aktywne tylko przy widocznym oknie)
-        self.auto_listen_enabled = True
+        # Cykl życia automatycznego nasłuchu (aktywne tylko przy widocznej szachownicy)
+        self.auto_listen_enabled = bool(self.settings.get("auto_listen", True))
         self._listen_stop = threading.Event()
         self._listen_stop.set()
         self._listen_thread: threading.Thread | None = None
 
-        self.voice = VoiceRecognizer(model_size="small", device="cpu", compute_type="int8")
+        self._poll_wake = threading.Event()
+        self._app_closing = False
+        self._tray_icon = None
+
+        whisper_model = self.settings.get("whisper_model", DEFAULT_WHISPER_MODEL)
+        self.voice = VoiceRecognizer(model_size=whisper_model, device="cpu", compute_type="int8")
 
         self._build_ui()
+        self._load_settings_into_form()
+
+        # Domyślnie otwieramy zakładkę Ustawienia
+        self.notebook.select(self.settings_tab)
 
         # Ładowanie modelu faster-whisper w tle po starcie aplikacji
         threading.Thread(target=self.voice._get_model, daemon=True).start()
@@ -191,18 +265,140 @@ class LichessNotifierApp:
         self.worker = threading.Thread(target=self._background_loop, daemon=True)
         self.worker.start()
 
-    def _build_ui(self):
-        main = ttk.Frame(self.root, padding=12)
-        main.pack(fill=tk.BOTH, expand=True)
+        self._start_tray_icon()
 
-        self.info_label = ttk.Label(main, text="", font=("Segoe UI", 11, "bold"))
+    def _start_tray_icon(self):
+        if pystray is None:
+            print("[Tray] Brak pakietu pystray – użyj `pip install pystray`, aby przywracać okno z zasobnika.")
+            return
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Ustawienia", lambda _icon, _item: self.root.after(0, self.show_settings)),
+            pystray.MenuItem("Szachownica", lambda _icon, _item: self.root.after(0, self.show_board_tab)),
+            pystray.MenuItem("Sprawdź teraz", lambda _icon, _item: self.root.after(0, self.on_check_now)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Wyjdź", lambda _icon, _item: self.root.after(0, self.quit_app)),
+        )
+        icon = pystray.Icon(
+            "lichess_voice_notifier",
+            create_tray_icon_image(),
+            "Lichess – Szachownica",
+            menu,
+        )
+        self._tray_icon = icon
+        threading.Thread(target=icon.run, daemon=True).start()
+
+    def _build_ui(self):
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+
+        self.settings_tab = ttk.Frame(self.notebook, padding=16)
+        self.board_tab = ttk.Frame(self.notebook, padding=12)
+
+        self.notebook.add(self.settings_tab, text="Ustawienia")
+        self.notebook.add(self.board_tab, text="Szachownica")
+
+        self._build_settings_tab()
+        self._build_board_tab()
+
+    def _build_settings_tab(self):
+        grid = ttk.Frame(self.settings_tab)
+        grid.pack(fill=tk.X)
+        grid.columnconfigure(1, weight=1)
+
+        # Klucz API
+        ttk.Label(grid, text="Klucz API Lichess:").grid(row=0, column=0, sticky="w", pady=(0, 8), padx=(0, 10))
+        token_row = ttk.Frame(grid)
+        token_row.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+        token_row.columnconfigure(0, weight=1)
+
+        self.api_key_var = tk.StringVar()
+        self.api_key_entry = ttk.Entry(token_row, textvariable=self.api_key_var, show="*", width=42)
+        self.api_key_entry.grid(row=0, column=0, sticky="ew")
+
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            token_row,
+            text="Pokaż",
+            variable=self.show_key_var,
+            command=self._toggle_api_key_visibility,
+        ).grid(row=0, column=1, padx=(8, 0))
+
+        # Interwał sprawdzania (minuty)
+        ttk.Label(grid, text="Interwał sprawdzania (min):").grid(row=1, column=0, sticky="w", pady=(0, 8), padx=(0, 10))
+        self.interval_var = tk.StringVar()
+        ttk.Entry(grid, textvariable=self.interval_var, width=12).grid(row=1, column=1, sticky="w", pady=(0, 8))
+
+        # Rozmiar planszy
+        ttk.Label(grid, text="Rozmiar planszy (px):").grid(row=2, column=0, sticky="w", pady=(0, 8), padx=(0, 10))
+        self.board_size_var = tk.StringVar()
+        ttk.Entry(grid, textvariable=self.board_size_var, width=12).grid(row=2, column=1, sticky="w", pady=(0, 8))
+
+        # Margines od prawego górnego rogu
+        ttk.Label(grid, text="Margines rogu (px):").grid(row=3, column=0, sticky="w", pady=(0, 8), padx=(0, 10))
+        self.margin_var = tk.StringVar()
+        ttk.Entry(grid, textvariable=self.margin_var, width=12).grid(row=3, column=1, sticky="w", pady=(0, 8))
+
+        # Model Whisper
+        ttk.Label(grid, text="Model Whisper:").grid(row=4, column=0, sticky="w", pady=(0, 12), padx=(0, 10))
+        self.whisper_model_var = tk.StringVar()
+        ttk.Combobox(
+            grid,
+            textvariable=self.whisper_model_var,
+            values=["tiny", "base", "small", "medium"],
+            state="readonly",
+            width=12,
+        ).grid(row=4, column=1, sticky="w", pady=(0, 12))
+
+        # Checkboxy
+        self.auto_listen_var = tk.BooleanVar()
+        ttk.Checkbutton(
+            self.settings_tab,
+            text="Automatyczny nasłuch głosowy po pojawieniu się partii",
+            variable=self.auto_listen_var,
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.always_on_top_var = tk.BooleanVar()
+        ttk.Checkbutton(
+            self.settings_tab,
+            text="Pokazuj okno na wierzchu (bez wymuszania fokusu)",
+            variable=self.always_on_top_var,
+        ).pack(anchor="w", pady=(0, 14))
+
+        # Przyciski akcji
+        btn_row = ttk.Frame(self.settings_tab)
+        btn_row.pack(fill=tk.X)
+
+        ttk.Button(btn_row, text="Zapisz ustawienia", command=self.on_save_settings).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btn_row, text="Sprawdź teraz", command=self.on_check_now).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btn_row, text="Minimalizuj do tła", command=self.hide_window).pack(side=tk.RIGHT)
+
+        tray_hint = (
+            "Kliknij ikonę w zasobniku systemowym (tray), aby przywrócić okno."
+            if pystray is not None
+            else "Uwaga: zainstaluj pystray, aby mieć ikonę w zasobniku systemowym."
+        )
+        self.settings_status = ttk.Label(
+            self.settings_tab,
+            text=f"Plik konfiguracji: {SETTINGS_FILE.name} | {tray_hint}",
+            foreground="#555",
+        )
+        self.settings_status.pack(anchor="w", pady=(14, 0))
+
+    def _build_board_tab(self):
+        self.info_label = ttk.Label(self.board_tab, text="Brak aktywnej partii.", font=("Segoe UI", 11, "bold"))
         self.info_label.pack(pady=(0, 8))
 
-        self.board_canvas = tk.Canvas(main, width=BOARD_SIZE, height=BOARD_SIZE, highlightthickness=0)
+        self.board_canvas = tk.Canvas(
+            self.board_tab, width=self.board_size, height=self.board_size, highlightthickness=0
+        )
         self.board_canvas.pack()
         self.board_canvas.bind("<Button-1>", self.on_board_click)
 
-        confirm_frame = ttk.Frame(main, padding=(0, 10, 0, 0))
+        confirm_frame = ttk.Frame(self.board_tab, padding=(0, 10, 0, 0))
         confirm_frame.pack(fill=tk.X)
 
         self.pending_label = ttk.Label(
@@ -222,11 +418,13 @@ class LichessNotifierApp:
         )
         self.confirm_btn.pack(side=tk.RIGHT)
 
-        actions_frame = ttk.Frame(main, padding=(0, 8, 0, 0))
+        actions_frame = ttk.Frame(self.board_tab, padding=(0, 8, 0, 0))
         actions_frame.pack(fill=tk.X)
 
         self.voice_toggle_btn = ttk.Button(
-            actions_frame, text="Pauzuj nasłuch", command=self.toggle_auto_listen
+            actions_frame,
+            text="Pauzuj nasłuch" if self.auto_listen_enabled else "Wznów nasłuch",
+            command=self.toggle_auto_listen,
         )
         self.voice_toggle_btn.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(actions_frame, text="Odśwież", command=self.on_refresh).pack(side=tk.LEFT, padx=(0, 6))
@@ -236,15 +434,88 @@ class LichessNotifierApp:
         ttk.Button(actions_frame, text="Poddaj się", command=self.request_resign_confirmation).pack(
             side=tk.LEFT, padx=(0, 6)
         )
-        self.next_btn = ttk.Button(actions_frame, text="Następna partia →", command=self.on_next_game)
+        self.next_btn = ttk.Button(actions_frame, text="Następna partia →", command=self.on_next_game, state=tk.DISABLED)
         self.next_btn.pack(side=tk.RIGHT)
 
         self.status_label = ttk.Label(
-            main,
+            self.board_tab,
             text="Oczekiwanie na nasłuch...",
             foreground="#555",
         )
         self.status_label.pack(pady=(8, 0), anchor="w")
+
+    def _load_settings_into_form(self):
+        self.api_key_var.set(self.settings.get("api_key", ""))
+        self.interval_var.set(str(self.settings.get("check_interval_minutes", DEFAULT_CHECK_INTERVAL_MINUTES)))
+        self.board_size_var.set(str(self.settings.get("board_size", DEFAULT_BOARD_SIZE)))
+        self.margin_var.set(str(self.settings.get("margin", DEFAULT_MARGIN)))
+        self.whisper_model_var.set(self.settings.get("whisper_model", DEFAULT_WHISPER_MODEL))
+        self.auto_listen_var.set(bool(self.settings.get("auto_listen", True)))
+        self.always_on_top_var.set(bool(self.settings.get("always_on_top", True)))
+
+    def _toggle_api_key_visibility(self):
+        self.api_key_entry.config(show="" if self.show_key_var.get() else "*")
+
+    def on_save_settings(self):
+        api_key = self.api_key_var.get().strip()
+        try:
+            interval_min = float(self.interval_var.get().replace(",", "."))
+            board_size = int(self.board_size_var.get())
+            margin = int(self.margin_var.get())
+        except ValueError:
+            messagebox.showerror("Błąd", "Interwał, rozmiar planszy i margines muszą być liczbami.")
+            return
+
+        if interval_min <= 0 or board_size < 240 or margin < 0:
+            messagebox.showerror("Błąd", "Podaj poprawne wartości (rozmiar planszy >= 240, interwał > 0).")
+            return
+
+        whisper_model = self.whisper_model_var.get() or DEFAULT_WHISPER_MODEL
+        model_changed = whisper_model != self.voice.model_size
+
+        updated = {
+            "api_key": api_key,
+            "check_interval_minutes": interval_min,
+            "board_size": board_size,
+            "margin": margin,
+            "auto_listen": bool(self.auto_listen_var.get()),
+            "always_on_top": bool(self.always_on_top_var.get()),
+            "whisper_model": whisper_model,
+        }
+        save_settings(updated)
+        self.settings = updated
+
+        self.token = api_key
+        self.check_interval_seconds = max(10, int(interval_min * 60))
+        self.board_size = board_size
+        self.margin = margin
+        self.always_on_top = updated["always_on_top"]
+        self.auto_listen_enabled = updated["auto_listen"]
+
+        self.board_canvas.config(width=self.board_size, height=self.board_size)
+        self.voice_toggle_btn.config(text="Pauzuj nasłuch" if self.auto_listen_enabled else "Wznów nasłuch")
+
+        if model_changed:
+            self._stop_auto_listen()
+            self.voice = VoiceRecognizer(model_size=whisper_model, device="cpu", compute_type="int8")
+            threading.Thread(target=self.voice._get_model, daemon=True).start()
+
+        if self.games and self.current_board:
+            self._redraw_board()
+            if self.auto_listen_enabled:
+                self._start_auto_listen()
+
+        self._poll_wake.set()
+        self.settings_status.config(text="Zapisano ustawienia.")
+
+    def on_check_now(self):
+        self.token = self.api_key_var.get().strip()
+        if not self.token:
+            self.show_settings()
+            messagebox.showwarning("Brak klucza API", "Najpierw wpisz i zapisz klucz API Lichess.")
+            return
+        self.settings_status.config(text="Sprawdzanie partii na Lichess...")
+        self._poll_wake.set()
 
     def _start_auto_listen(self):
         if not self.auto_listen_enabled:
@@ -260,6 +531,10 @@ class LichessNotifierApp:
 
     def toggle_auto_listen(self):
         self.auto_listen_enabled = not self.auto_listen_enabled
+        self.settings["auto_listen"] = self.auto_listen_enabled
+        self.auto_listen_var.set(self.auto_listen_enabled)
+        save_settings(self.settings)
+
         if self.auto_listen_enabled:
             self.voice_toggle_btn.config(text="Pauzuj nasłuch")
             self._start_auto_listen()
@@ -270,7 +545,7 @@ class LichessNotifierApp:
             self.status_label.config(text="Nasłuch głosowy wstrzymany.")
 
     def _auto_listen_loop(self):
-        while not self._listen_stop.is_set():
+        while not self._listen_stop.is_set() and not self._app_closing:
             if self.busy or self.current_board is None or not self.games:
                 time.sleep(0.25)
                 continue
@@ -304,27 +579,53 @@ class LichessNotifierApp:
                 self.root.after(0, self._after_voice_err, f"Błąd rozpoznawania głosu: {exc}")
 
     def _background_loop(self):
-        while True:
-            try:
-                games = get_my_turn_games(self.token)
-                if games:
-                    self.root.after(0, self.show_games, games)
-            except requests.RequestException as exc:
-                print(f"[Błąd API] {exc}")
-            except Exception as exc:
-                print(f"[Błąd] {exc}")
+        while not self._app_closing:
+            self._poll_wake.clear()
+            token = self.token
+            if token:
+                try:
+                    games = get_my_turn_games(token)
+                    if games:
+                        self.root.after(0, self.show_games, games)
+                    else:
+                        self.root.after(0, self.settings_status.config, {"text": "Brak partii z Twoim ruchem."})
+                except requests.RequestException as exc:
+                    print(f"[Błąd API] {exc}")
+                    self.root.after(0, self.settings_status.config, {"text": f"Błąd API: {exc}"})
+                except Exception as exc:
+                    print(f"[Błąd] {exc}")
 
-            time.sleep(CHECK_INTERVAL_SECONDS)
+            self._poll_wake.wait(self.check_interval_seconds)
+
+    def show_settings(self):
+        self._stop_auto_listen()
+        self.notebook.select(self.settings_tab)
+        self.root.state("normal")
+        self.root.deiconify()
+        self._place_top_right(margin=self.margin)
+        self.root.attributes("-topmost", self.always_on_top)
+        self.root.lift()
+
+    def show_board_tab(self):
+        self.notebook.select(self.board_tab)
+        self.root.state("normal")
+        self.root.deiconify()
+        self._place_top_right(margin=self.margin)
+        self.root.attributes("-topmost", self.always_on_top)
+        self.root.lift()
+        if self.games and self.current_board:
+            self._start_auto_listen()
 
     def show_games(self, games: list[dict]):
         self.games = games
         self.current_index = 0
         self._load_current_game()
 
+        self.notebook.select(self.board_tab)
         self.root.state("normal")
         self.root.deiconify()
-        self._place_top_right(margin=20)
-        self.root.attributes("-topmost", True)
+        self._place_top_right(margin=self.margin)
+        self.root.attributes("-topmost", self.always_on_top)
         self.root.lift()
 
         self.root.after(500, self._reassert_topmost)
@@ -333,10 +634,10 @@ class LichessNotifierApp:
         self._start_auto_listen()
 
     def _reassert_topmost(self):
-        if str(self.root.state()) == "withdrawn":
+        if self._app_closing or str(self.root.state()) == "withdrawn":
             return
-        self._place_top_right(margin=20)
-        self.root.attributes("-topmost", True)
+        self._place_top_right(margin=self.margin)
+        self.root.attributes("-topmost", self.always_on_top)
         self.root.lift()
 
     def _clear_selection_and_pending(self):
@@ -411,15 +712,15 @@ class LichessNotifierApp:
             selected_square=self.selected_square,
             legal_targets=self.legal_targets,
             pending_move=self.pending_move if self.pending_action == "move" else None,
-            size=BOARD_SIZE,
+            size=self.board_size,
         )
         self.board_canvas.delete("all")
         self.board_canvas.create_image(0, 0, anchor=tk.NW, image=self.board_photo)
 
     def _coords_to_square(self, x: int, y: int) -> chess.Square | None:
-        margin = BOARD_SIZE * 0.045
-        inner = BOARD_SIZE - 2 * margin
-        if x < margin or x > BOARD_SIZE - margin or y < margin or y > BOARD_SIZE - margin:
+        margin = self.board_size * 0.045
+        inner = self.board_size - 2 * margin
+        if x < margin or x > self.board_size - margin or y < margin or y > self.board_size - margin:
             return None
 
         col = int((x - margin) / (inner / 8))
@@ -607,7 +908,7 @@ class LichessNotifierApp:
         self.busy = False
         self.voice_toggle_btn.config(state=tk.NORMAL)
         self._clear_selection_and_pending()
-        # messagebox.showinfo("Gotowe", f"{message} w partii {game_id}.")
+        self.status_label.config(text=f"{message} ({game_id}).")
 
         if remove_game:
             self.games.pop(self.current_index)
@@ -634,7 +935,7 @@ class LichessNotifierApp:
             self.current_index = (self.current_index + 1) % len(self.games)
             self._load_current_game()
 
-    def _place_top_right(self, margin: int = 20):
+    def _place_top_right(self, margin: int = DEFAULT_MARGIN):
         self.root.update_idletasks()
         width = self.root.winfo_width() or self.root.winfo_reqwidth()
         screen_w = self.root.winfo_screenwidth()
@@ -644,16 +945,28 @@ class LichessNotifierApp:
 
     def hide_window(self):
         self._stop_auto_listen()
+        self.root.attributes("-topmost", False)
         self.root.withdraw()
+
+    def on_close_window(self):
+        self.hide_window()
+
+    def quit_app(self):
+        self._app_closing = True
+        self._stop_auto_listen()
+        self._poll_wake.set()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        self.root.quit()
+        self.root.destroy()
 
     def run(self):
         self.root.mainloop()
 
 
 if __name__ == "__main__":
-    api_token = os.getenv("API_KEY")
-    if not api_token:
-        raise ValueError("Missing API_KEY in environment or .env file")
-
-    app = LichessNotifierApp(api_token)
+    app = LichessNotifierApp()
     app.run()
