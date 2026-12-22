@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('.venv/Lib/site-packages/cairosvg/VERSION', 'cairosvg')]
 binaries = []
-hiddenimports = ['PIL._tkinter_finder', 'pystray._win32']
+hiddenimports = ['tkinter', 'tkinter.ttk', 'PIL._tkinter_finder', 'pystray._win32']
 datas += collect_data_files('cairosvg')
 datas += collect_data_files('setuptools')
 tmp_ret = collect_all('faster_whisper')

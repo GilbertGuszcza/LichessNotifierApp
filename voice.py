@@ -1,7 +1,6 @@
 import difflib
 import re
 import threading
-import time
 import chess
 import numpy as np
 import sounddevice as sd
@@ -24,6 +23,17 @@ LETTER_FIXES = {
     "gie": "g", "ge": "g", "g": "g", "ha": "h", "h": "h",
 }
 
+NUMBER_FIXES = {
+    "jeden": "1", "raz": "1", "1": "1",
+    "dwa": "2", "dwójka": "2", "2": "2",
+    "trzy": "3", "trójka": "3", "3": "3",
+    "cztery": "4", "czwórka": "4", "4": "4",
+    "pięć": "5", "piątka": "5", "5": "5",
+    "sześć": "6", "szóstka": "6", "6": "6",
+    "siedem": "7", "siódemka": "7", "7": "7",
+    "osiem": "8", "ósemka": "8", "8": "8",
+}
+
 DRAW_KEYWORDS = [
     "remis", "remisu", "proponuję remis", "zaproponuj remis",
     "akceptuję remis", "zgoda na remis", "przyjmuję remis",
@@ -36,11 +46,23 @@ RESIGN_KEYWORDS = [
 
 ACCEPT_KEYWORDS = [
     "zgadzam się", "akceptuję", "przyjmuję", "dobrze", "okej", "ok",
+    "tak", "jest ok", "zgoda", "ruch jest ok", "ruch jest poprawny",
+    "ruch jest dobry", "ruch jest akceptowalny", "ruch jest zgodny",
+    "ruch jest w porządku", "ruch jest właściwy", "ruch jest odpowiedni",
+    "ruch jest prawidłowy",
 ]
 
 DECLINE_KEYWORDS = [
     "nie zgadzam się", "odrzucam", "odrzuć", "źle", "nie",
 ]
+
+CHESS_INITIAL_PROMPT = (
+    "Szachy po polsku. Figury: król, hetman, dama, wieża, goniec, skoczek, koń, pion, pionek. "
+    "Pola: a1, a2, b3, c4, d5, e4, e2, f3, g5, h5, c6, d4, e5, f7, g1, h8. "
+    "Komendy: mała roszada, duża roszada, krótka roszada, długa roszada, "
+    "remis, proponuję remis, akceptuję remis, poddaję się, rezygnuję, "
+    "zgadzam się, nie zgadzam się, akceptuję, odrzucam, ok, okej, tak, nie."
+)
 
 
 class VoiceRecognizer:
@@ -69,17 +91,16 @@ class VoiceRecognizer:
         except Exception:
             pass
 
-    def transcribe_pcm(self, pcm: np.ndarray) -> str:
+    def transcribe_pcm(self, pcm) -> str:
         model = self._get_model()
-        segments, _ = model.transcribe(
+        segments, _info = model.transcribe(
             pcm,
             language="pl",
+            initial_prompt=CHESS_INITIAL_PROMPT,
+            vad_filter=False,
             beam_size=5,
-            vad_filter=True,
-            initial_prompt=(
-                "Szachy po polsku: skoczek, goniec, wieża, hetman, król, pion, "
-                "duża roszada, mała roszada, remis, poddaję się, zgadzam się, nie zgadzam się."
-            ),
+            temperature=0.0,
+            condition_on_previous_text=False,
         )
         return " ".join(seg.text.strip() for seg in segments).strip()
 
@@ -165,14 +186,21 @@ def normalize_pl(text: str) -> str:
     t = re.sub(r"[.,!?-]", " ", t)
     t = re.sub(r"\b(na|bije|bierze|z|do|szach|mat)\b", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    nums = {
-        "jeden": "1", "raz": "1", "dwa": "2", "trzy": "3", "cztery": "4",
-        "pięć": "5", "sześć": "6", "siedem": "7", "osiem": "8",
-    }
-    words = [nums.get(w, LETTER_FIXES.get(w, w)) for w in t.split()]
+    words = [NUMBER_FIXES.get(w, LETTER_FIXES.get(w, w)) for w in t.split()]
     out = " ".join(words)
     out = re.sub(r"\b([a-h])\s+([1-8])\b", r"\1\2", out)
     return out
+
+
+def _pick_preferred_move(moves: list[chess.Move]) -> chess.Move | None:
+    if not moves:
+        return None
+    if len(moves) == 1:
+        return moves[0]
+    queen_promos = [m for m in moves if m.promotion == chess.QUEEN]
+    if len(queen_promos) == 1:
+        return queen_promos[0]
+    return None
 
 
 def parse_voice_command(transcript: str, board: chess.Board) -> tuple[str | None, chess.Move | None]:
@@ -194,25 +222,29 @@ def parse_voice_command(transcript: str, board: chess.Board) -> tuple[str | None
             if not is_long and board.is_kingside_castling(m):
                 return "move", m
 
-    phrases: dict[str, chess.Move] = {}
+    phrases: dict[str, list[chess.Move]] = {}
     for move in board.legal_moves:
         piece = board.piece_at(move.from_square)
         if not piece:
             continue
         dst = chess.square_name(move.to_square)
         src = chess.square_name(move.from_square)
-        phrases[f"{src} {dst}"] = move
-        phrases[f"{src}{dst}"] = move
+        for label in (f"{src} {dst}", f"{src}{dst}"):
+            phrases.setdefault(label, []).append(move)
         for name in PIECE_NAMES_PL[piece.piece_type]:
             label = f"{name} {dst}".strip()
-            phrases[label] = move
+            phrases.setdefault(label, []).append(move)
 
     if text in phrases:
-        return "move", phrases[text]
+        picked = _pick_preferred_move(phrases[text])
+        if picked is not None:
+            return "move", picked
 
-    best = difflib.get_close_matches(text, phrases.keys(), n=1, cutoff=0.55)
+    best = difflib.get_close_matches(text, phrases.keys(), n=1, cutoff=0.68)
     if best:
-        return "move", phrases[best[0]]
+        picked = _pick_preferred_move(phrases[best[0]])
+        if picked is not None:
+            return "move", picked
 
     return None, None
 

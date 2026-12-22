@@ -1,0 +1,155 @@
+{
+  "talks": [
+    {
+      "tag": "ruch_krol",
+      "examples": [
+        "król e1",
+        "króla e2",
+        "królem f1",
+        "król be 1",
+        "król ha 8",
+        "król e1 do e2",
+        "króla na f1"
+      ]
+    },
+    {
+      "tag": "ruch_hetman",
+      "examples": [
+        "hetman d1",
+        "hetmana h5",
+        "dama d1",
+        "damę e2",
+        "hetman ce 5",
+        "hetman de 8",
+        "hetmana na g7"
+      ]
+    },
+    {
+      "tag": "ruch_wieza",
+      "examples": [
+        "wieża a1",
+        "wieżę a8",
+        "wieżą f1",
+        "wieża ha 1",
+        "wieża de 1",
+        "wieżę na e8"
+      ]
+    },
+    {
+      "tag": "ruch_goniec",
+      "examples": [
+        "goniec c4",
+        "gońca f7",
+        "gońcem b5",
+        "goniec gie 5",
+        "goniec ef 4",
+        "gońca na g5"
+      ]
+    },
+    {
+      "tag": "ruch_skoczek",
+      "examples": [
+        "skoczek f3",
+        "skoczka c6",
+        "koń g1",
+        "konia d5",
+        "skoczek ef 3",
+        "skoczek gie 5",
+        "skoczka na e4"
+      ]
+    },
+    {
+      "tag": "ruch_pion",
+      "examples": [
+        "pion e4",
+        "pionek d4",
+        "piona c5",
+        "e4",
+        "e2 e4",
+        "de 4",
+        "ef 4",
+        "be 3",
+        "ce 4",
+        "gie 3",
+        "ha 4",
+        "pion e2 na e4"
+      ]
+    },
+    {
+      "tag": "roszada",
+      "examples": [
+        "roszada",
+        "mała roszada",
+        "duża roszada",
+        "krótka roszada",
+        "długa roszada",
+        "o o",
+        "o o o"
+      ]
+    },
+    {
+      "tag": "remis",
+      "examples": [
+        "remis",
+        "remisu",
+        "proponuję remis",
+        "zaproponuj remis",
+        "akceptuję remis",
+        "zgoda na remis",
+        "przyjmuję remis"
+      ]
+    },
+    {
+      "tag": "poddanie",
+      "examples": [
+        "poddaję się",
+        "poddaje się",
+        "poddaję",
+        "poddaj",
+        "rezygnuję",
+        "rezygnuje",
+        "koniec partii",
+        "poddanie"
+      ]
+    },
+    {
+      "tag": "potwierdzenie_tak",
+      "examples": [
+        "zgadzam się",
+        "akceptuję",
+        "przyjmuję",
+        "dobrze",
+        "okej",
+        "ok",
+        "tak",
+        "jest ok",
+        "zgoda",
+        "ruch jest ok",
+        "ruch jest poprawny",
+        "ruch jest dobry",
+        "ruch jest akceptowalny",
+        "ruch jest zgodny",
+        "ruch jest w porządku",
+        "ruch jest właściwy",
+        "ruch jest odpowiedni",
+        "ruch jest prawidłowy"
+      ]
+    },
+    {
+      "tag": "potwierdzenie_nie",
+      "examples": [
+        "nie zgadzam się",
+        "odrzucam",
+        "odrzuć",
+        "źle",
+        "nie",
+        "nie jest ok",
+        "nie jest poprawny",
+        "nie jest dobry",
+        "nie jest akceptowalny",
+        "ruch jest nieprawidłowy",
+        "ruch jest niepoprawny"
+      ]
+    }
+  ]
+}

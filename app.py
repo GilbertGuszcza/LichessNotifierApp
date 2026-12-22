@@ -9,6 +9,7 @@ from tkinter import messagebox, ttk
 
 import cairosvg
 import chess
+import chess.variant
 import chess.svg
 import requests
 from dotenv import load_dotenv
